@@ -1,6 +1,12 @@
 import Foundation
 
-package struct Draft: Sendable {
+private let reviewFormat = Date.ISO8601FormatStyle(timeZone: .current).year().month().day()
+
+package struct Draft: Sendable, Codable {
+    private enum CodingKeys: CodingKey {
+        case text, type, options, conclusion, reason, review, images
+    }
+    package var images = [Data]()
     package var text = ""
     package var type = ""
     package var source = ""
@@ -14,26 +20,40 @@ package struct Draft: Sendable {
     package var file: URL?
     package init() {}
 
-    package var hasContent: Bool {
-        let fields = [text, selection, url] + (type == "decision" ? [options, conclusion, reason] : [])
-        return file != nil || fields.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    package var hasDecision: Bool {
+        review != nil || [options, conclusion, reason].contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
-    func markdown(created: Date, delivery: Delivery?, attachment: String?) throws -> String {
+    package var hasInput: Bool {
+        file != nil || !images.isEmpty || hasDecision || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    package var hasContent: Bool {
+        hasInput || !selection.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !url.isEmpty
+    }
+
+    package mutating func clearContext() {
+        source = ""
+        url = ""
+        title = ""
+        selection = ""
+    }
+
+    func markdown(created: Date, delivery: Delivery?, attachments: [String]) throws -> String {
         var fields = ["---", "created: " + timestamp(created)]
         for (key, value) in [("type", type), ("source", source), ("url", url), ("title", title)] where !value.isEmpty {
             fields.append(key + ": " + (try Frontmatter.quoted(value)))
         }
-        if type == "decision" {
+        if hasDecision {
             for (key, value) in [("options", options), ("conclusion", conclusion), ("reason", reason)] where !value.isEmpty {
                 fields.append(key + ": " + (try Frontmatter.quoted(value)))
             }
-            if let review { fields.append("review_at: " + timestamp(review)) }
+            if let review { fields.append("review_at: " + review.formatted(reviewFormat)) }
         }
         fields += try Frontmatter.deliveryLines(delivery)
         var parts = [text]
         if !selection.isEmpty { parts.append("> " + selection.replacingOccurrences(of: "\n", with: "\n> ")) }
-        if let attachment { parts.append("![[\(attachment)]]") }
+        for attachment in attachments { parts.append("![[\(attachment)]]") }
         return (fields + ["---", parts.filter { !$0.isEmpty }.joined(separator: "\n\n")]).joined(separator: "\n") + "\n"
     }
 }
@@ -43,6 +63,8 @@ package struct Record: Identifiable, Sendable {
     package let id: URL
     package let created: Date
     package let title: String
+    package let type: String?
+    package let review: Date?
     package let slot: String?
     package let processAt: Date?
     package let result: String?
@@ -50,12 +72,13 @@ package struct Record: Identifiable, Sendable {
     package let state: State
 
     init(file: URL, header: Frontmatter) throws {
-        guard let created = parseDate(header["created"]) else { throw ClewlineError("缺少有效的 created 时间") }
+        guard let created = parseDate(header["created"]) else { throw ClewlineError("记录文件缺少有效的创建时间。") }
         self.created = created
         id = file
-        let slug = file.deletingPathExtension().lastPathComponent.dropFirst(16)
-        title = header["title"] ?? header["conclusion"] ?? header["url"] ??
-            (slug.isEmpty ? file.lastPathComponent : slug.replacingOccurrences(of: "-", with: " "))
+        type = header["type"]
+        let reviewAt = header["review_at"]
+        review = parseDate(reviewAt) ?? reviewAt.flatMap { try? reviewFormat.parse($0) }
+        title = Self.displayTitle(header, file: file)
         slot = header["slot"]
         processAt = parseDate(header["process_at"])
         result = header["result"]
@@ -64,17 +87,41 @@ package struct Record: Identifiable, Sendable {
         else { state = slot == nil ? .saved : .pending }
     }
 
+    private static func displayTitle(_ header: Frontmatter, file: URL) -> String {
+        if let conclusion = header["conclusion"] { return conclusion }
+        var quote: String?
+        var attachment: String?
+        for raw in header.body.lazy.split(whereSeparator: \.isNewline) {
+            let line = String(raw).trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            if line.hasPrefix(">") {
+                let text = line.dropFirst().trimmingCharacters(in: .whitespaces)
+                if quote == nil, !text.isEmpty {
+                    quote = text.firstMatch(of: /^.*?(?:[。！？!?]|\.(?=\s|$))/).map { String($0.output) } ?? text
+                }
+            } else if line.hasPrefix("![["), line.hasSuffix("]]") {
+                attachment = attachment ?? line.dropFirst(3).dropLast(2).split(separator: "/").last.map(String.init)
+            } else {
+                return line
+            }
+        }
+        if let label = quote ?? header["title"] ?? attachment ?? header["url"] { return label }
+        let stem = file.deletingPathExtension().lastPathComponent
+        guard let match = stem.prefixMatch(of: /^[0-9]{8}-[0-9]{6}-(.+)/) else { return stem }
+        return match.1.replacingOccurrences(of: "-", with: " ")
+    }
+
     package func resultFile(in vault: URL) throws -> URL {
-        guard var path = result, !path.isEmpty else { throw ClewlineError("Facet 尚未写入结果路径。") }
+        guard var path = result, !path.isEmpty else { throw ClewlineError("尚未生成对应的笔记路径。") }
         if path.hasPrefix("[["), path.hasSuffix("]]") { path = String(path.dropFirst(2).dropLast(2)) }
         path = String(path.prefix { $0 != "|" && $0 != "#" })
         guard !path.isEmpty, !path.hasPrefix("/"), !path.components(separatedBy: "/").contains("..")
-        else { throw ClewlineError("结果路径必须位于 Vault 内。") }
+        else { throw ClewlineError("结果笔记必须位于知识库文件夹内。") }
         if !path.lowercased().hasSuffix(".md") { path += ".md" }
         let file = vault.appendingPathComponent(path).resolvingSymlinksInPath()
         guard file.path.hasPrefix(vault.resolvingSymlinksInPath().path + "/"), file.pathExtension.lowercased() == "md",
-              try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
-        else { throw ClewlineError("找不到 Vault 内的结果笔记。") }
+              (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        else { throw ClewlineError("找不到对应的结果笔记，可能已被移动或删除。") }
         return file
     }
 }
@@ -94,7 +141,7 @@ package struct RecordStore: Sendable {
         let base = vault.resolvingSymlinksInPath().appendingPathComponent("records").path
         guard root.resolvingSymlinksInPath().path == base,
               path.resolvingSymlinksInPath().path.hasPrefix(base + "/") else {
-            throw ClewlineError("路径超出 records 目录。")
+            throw ClewlineError("目标路径超出了记录文件夹范围。")
         }
     }
 
@@ -107,7 +154,7 @@ package struct RecordStore: Sendable {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyyMMdd-HHmmss"
-        let preview = [draft.title, draft.text, draft.conclusion, draft.selection, draft.url]
+        let preview = [draft.conclusion, draft.text, draft.selection, draft.title, draft.url]
             .first { !$0.isEmpty } ?? ""
         let slug = preview.prefix(80).split { !$0.isLetter && !$0.isNumber }.joined(separator: "-").prefix(30)
         let name = formatter.string(from: now) + "-" + (slug.isEmpty ? "note" : String(slug))
@@ -118,30 +165,37 @@ package struct RecordStore: Sendable {
             base = folder.appendingPathComponent("\(name)-\(suffix)")
         }
         let file = base.appendingPathExtension("md")
-        let attachment = draft.file.map { base.lastPathComponent + "/" + $0.lastPathComponent }
-        let markdown = try draft.markdown(created: now, delivery: delivery, attachment: attachment)
+        let images = draft.images.indices.map { "截图-\($0 + 1).png" }
+        let names = [draft.file?.lastPathComponent].compactMap { $0 } + images
+        let markdown = try draft.markdown(created: now, delivery: delivery,
+                                          attachments: names.map { base.lastPathComponent + "/" + $0 })
         if let source = draft.file {
             guard try source.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
-                throw ClewlineError("仅支持拖入普通文件。")
+                throw ClewlineError("暂不支持拖入文件夹，请拖入单个文件。")
             }
+        }
+        if !names.isEmpty {
             try files.createDirectory(at: base, withIntermediateDirectories: false)
         }
         do {
             if let source = draft.file {
                 try files.copyItem(at: source, to: base.appendingPathComponent(source.lastPathComponent))
             }
+            for (name, data) in zip(images, draft.images) {
+                try data.write(to: base.appendingPathComponent(name), options: .withoutOverwriting)
+            }
             try Data(markdown.utf8).write(to: file, options: .withoutOverwriting)
         } catch {
-            if attachment != nil { try files.removeItem(at: base) }
+            if !names.isEmpty { try files.removeItem(at: base) }
             throw error
         }
         return file
     }
 
-    package func update(_ file: URL, delivery: Delivery?) throws {
+    package func update(_ file: URL, delivery: Delivery?, retry: Bool = false) throws {
         try check(file)
         var header = try Frontmatter(String(contentsOf: file, encoding: .utf8))
-        let markdown = try header.schedule(delivery)
+        let markdown = try header.schedule(delivery, retry: retry)
         try markdown.write(to: file, atomically: true, encoding: .utf8)
     }
 
@@ -149,25 +203,8 @@ package struct RecordStore: Sendable {
         try check(file)
         guard file.pathExtension.lowercased() == "md",
               try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
-        else { throw ClewlineError("只能删除 Markdown 记录。") }
+        else { throw ClewlineError("只能移除 Markdown 格式的记录文件。") }
         try files.trashItem(at: file, resultingItemURL: nil)
-    }
-
-    private func read(_ file: URL) throws -> Record {
-        let handle = try FileHandle(forReadingFrom: file)
-        defer { try? handle.close() }
-        var data = Data()
-        while let chunk = try handle.read(upToCount: 4096), !chunk.isEmpty {
-            data.append(chunk)
-            guard data.starts(with: "---".utf8) else { break }
-            let delimiter = Data((data.starts(with: "---\r".utf8) ? "\r\n---\r\n" : "\n---\n").utf8)
-            let offset = max(0, data.count - chunk.count - delimiter.count)
-            if let end = data.range(of: delimiter, in: offset..<data.count) {
-                let markdown = String(decoding: data[..<end.upperBound], as: UTF8.self)
-                return try Record(file: file, header: Frontmatter(markdown))
-            }
-        }
-        throw ClewlineError("缺少 frontmatter")
     }
 
     package func recent(now: Date = .now) throws -> (records: [Record], issues: [String]) {
@@ -181,7 +218,8 @@ package struct RecordStore: Sendable {
             for file in entries where file.pathExtension.lowercased() == "md" {
                 do {
                     guard try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else { continue }
-                    records.append(try read(file))
+                    let header = try Frontmatter(String(contentsOf: file, encoding: .utf8))
+                    records.append(try Record(file: file, header: header))
                 } catch { issues.append("\(file.lastPathComponent) · \(error.localizedDescription)") }
             }
         }

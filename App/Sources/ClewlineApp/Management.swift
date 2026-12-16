@@ -1,16 +1,238 @@
 import ClewlineCore
+import ServiceManagement
 import SwiftUI
+
+@MainActor @Observable
+final class SkillControls: NSObject, NSToolbarDelegate {
+    var filter: Bool?
+    var search = ""
+    var copying: (Agent, Agent)?
+    var refresh = 0
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.flexibleSpace, .init("controls")]
+    }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarAllowedItemIdentifiers(toolbar)
+    }
+
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
+                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        guard id.rawValue == "controls" else { return nil }
+        let item = NSToolbarItem(itemIdentifier: id)
+        item.view = NSHostingView(rootView: controls)
+        return item
+    }
+
+    private var controls: some View {
+        @Bindable var model = self
+        return HStack(spacing: 12) {
+            Picker("筛选", selection: $model.filter) {
+                Text("全部").tag(Bool?.none)
+                Text("未启用").tag(false as Bool?)
+                Text("已启用").tag(true as Bool?)
+            }.pickerStyle(.segmented).labelsHidden()
+            Menu("复制配置") {
+                ForEach(Agent.allCases) { from in
+                    Menu("从 \(from.info.name) 复制到") {
+                        ForEach(Agent.allCases.filter { $0 != from }) { to in
+                            Button(to.info.name) { model.copying = (from, to) }
+                        }
+                    }
+                }
+            }
+            Button { model.refresh += 1 } label: { Image(systemName: "arrow.clockwise") }.help("刷新")
+            TextField("搜索名称、简介或来源", text: $model.search)
+                .textFieldStyle(.roundedBorder).frame(width: 220)
+        }.fixedSize()
+    }
+}
 
 struct Management: View {
     let book: Notebook
-    @State private var paths: Paths
-    @State private var settings = false
-    @State private var search = ""
+    let controls: SkillControls
     @State private var skills = [Skill]()
     @State private var readOnly = [String]()
+    @State private var issues = [String]()
     @State private var message: String?
-    @State private var copying: (Agent, Agent)?
     @State private var showReadOnly = false
+    @State private var hovered: String?
+
+    private static let icons = Dictionary(uniqueKeysWithValues: Agent.allCases.compactMap { agent -> (Agent, NSImage)? in
+        guard let file = Bundle.main.url(forResource: agent.info.icon, withExtension: "svg", subdirectory: "AgentIcons"),
+              let icon = NSImage(contentsOf: file) else { return nil }
+        icon.isTemplate = agent.info.icon.hasSuffix("template")
+        return (agent, icon)
+    })
+
+    var body: some View {
+        let filtered = skills.filter { skill in
+            if let filter = controls.filter, filter != skill.links.values.contains(.linked) { return false }
+            return controls.search.isEmpty || [skill.name, skill.id, skill.description, skill.source ?? ""].contains {
+                $0.localizedCaseInsensitiveContains(controls.search)
+            }
+        }
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                Text(filtered.isEmpty ? "Skills" : "\(filtered.count) 个 Skill")
+                    .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                ForEach(Agent.allCases) { agent in
+                    HStack(spacing: 4) {
+                        if let icon = Self.icons[agent] {
+                            Image(nsImage: icon).resizable().scaledToFit().frame(width: 16, height: 16)
+                        }
+                        Text(agent.info.name).font(.caption.weight(.medium))
+                    }.frame(width: 110).help(book.paths.agents[agent] ?? "")
+                }
+                Spacer().frame(width: 30)
+            }.padding(.horizontal, 16).padding(.vertical, 10)
+            Divider()
+            List(filtered) { skill in
+                row(skill).listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+            }.listStyle(.plain)
+                .overlay {
+                    if filtered.isEmpty {
+                        ContentUnavailableView(skills.isEmpty ? "未找到任何 Skill" : "没有匹配的 Skill",
+                            systemImage: "folder", description: skills.isEmpty ? Text("请在“设置”中检查 Skills 源文件夹。") : nil)
+                    }
+                }
+            Divider()
+            if let message {
+                HStack {
+                    ScrollView { Text(message).textSelection(.enabled).foregroundStyle(.red) }.frame(maxHeight: 80)
+                    Button("好") { self.message = nil }
+                }.padding()
+            }
+            HStack {
+                Text("OpenCode 会自动共享 Claude Code 和 Codex 中已启用的 Skill。")
+                Spacer()
+                if !issues.isEmpty {
+                    Label("部分信息无法读取", systemImage: "exclamationmark.triangle").help(issues.joined(separator: "\n"))
+                }
+                if !readOnly.isEmpty {
+                    Button("未托管项 (\(readOnly.count))") { showReadOnly.toggle() }
+                        .popover(isPresented: $showReadOnly) {
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    ForEach(readOnly, id: \.self) { Text($0).textSelection(.enabled) }
+                                }.padding()
+                            }.frame(width: 460, height: 200)
+                        }
+                }
+            }.padding(12).foregroundStyle(.secondary).font(.callout)
+        }
+        .frame(minWidth: 840, minHeight: 520)
+        .onAppear(perform: scan)
+        .onChange(of: controls.refresh) { message = nil; scan() }
+        .onChange(of: book.paths) { scan() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            if (note.object as? NSWindow)?.identifier?.rawValue == "management" { scan() }
+        }
+        .alert(copyTitle, isPresented: Binding(get: { controls.copying != nil }, set: { if !$0 { controls.copying = nil } }),
+               presenting: controls.copying) { from, to in
+            Button("取消", role: .cancel) {}
+            Button("替换", role: .destructive) { change(copyChanges(from, to)) }
+        } message: { from, to in
+            let changes = copyChanges(from, to)
+            let add = changes.filter(\.enabled).count
+            let skip = skills.filter { $0.links[from] == .protected || $0.links[to] == .protected }.count
+            Text("将启用 \(add) 项、停用 \(changes.count - add) 项，跳过 \(skip) 个未托管项。")
+        }
+    }
+
+    private var copyTitle: String {
+        guard let (from, to) = controls.copying else { return "" }
+        return "要将 \(from.info.name) 的配置复制到 \(to.info.name) 吗？"
+    }
+
+    private typealias Change = (id: String, agent: Agent, enabled: Bool)
+
+    private func copyChanges(_ from: Agent, _ to: Agent) -> [Change] {
+        skills.compactMap { skill in
+            guard skill.links[from] != .protected, skill.links[to] != .protected,
+                  skill.links[from] != skill.links[to] else { return nil }
+            return (skill.id, to, skill.links[from] == .linked)
+        }
+    }
+
+    private func row(_ skill: Skill) -> some View {
+        HStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(skill.name).fontWeight(.medium).textSelection(.enabled)
+                Text(skill.description).foregroundStyle(.secondary).lineLimit(2).help(skill.description)
+                HStack {
+                    if let source = skill.source { Text(source) }
+                    if let date = skill.installed { Text(date, style: .date) }
+                }.font(.caption).foregroundStyle(.tertiary)
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(.trailing, 12)
+            ForEach(Agent.allCases) { cell(skill, $0).frame(width: 110) }
+            Menu {
+                ForEach([true, false], id: \.self) { enabled in
+                    let targets = Agent.allCases.filter { skill.links[$0] == (enabled ? .off : .linked) }
+                    Button(enabled ? "在所有 Agent 中启用" : "在所有 Agent 中停用") {
+                        change(targets.map { (skill.id, $0, enabled) })
+                    }.disabled(targets.isEmpty)
+                }
+                Button("在访达中显示") {
+                    NSWorkspace.shared.activateFileViewerSelecting([book.paths.skills.root.appendingPathComponent(skill.id)])
+                }
+            } label: { Image(systemName: "ellipsis.circle") }
+                .menuIndicator(.hidden).menuStyle(.borderlessButton).fixedSize().frame(width: 30)
+                .help("更多操作").opacity(hovered == skill.id ? 1 : 0)
+        }.contentShape(Rectangle()).onHover { inside in
+            if inside { hovered = skill.id } else if hovered == skill.id { hovered = nil }
+        }
+    }
+
+    @ViewBuilder private func cell(_ skill: Skill, _ agent: Agent) -> some View {
+        if skill.links[agent] == .protected {
+            Image(systemName: "lock").foregroundStyle(.secondary).help("非本应用管理的文件夹或链接，不会修改。")
+        } else {
+            let sources = skill.inherited(agent).map(\.info.name).joined(separator: "、")
+            VStack(spacing: 2) {
+                Toggle("\(skill.name) · \(agent.info.name)", isOn: Binding(
+                    get: { skill.links[agent] == .linked },
+                    set: { enabled in change([(skill.id, agent, enabled)]) }
+                )).toggleStyle(.checkbox).labelsHidden()
+                if !sources.isEmpty {
+                    Text("自动共享").font(.caption2).foregroundStyle(.tertiary)
+                }
+            }.help(sources.isEmpty ? "为 \(agent.info.name) 启用或停用此 Skill" :
+                    "已通过 \(sources) 自动共享。若要仅在 OpenCode 中禁用，需在 opencode.json 的 permissions 中添加 deny 规则。")
+        }
+    }
+
+    private func scan() {
+        do { (skills, readOnly, issues) = try book.paths.skills.scan() }
+        catch {
+            skills = []
+            readOnly = []
+            issues = []
+            message = error.localizedDescription
+        }
+    }
+
+    private func change(_ changes: [Change]) {
+        let library = book.paths.skills
+        var failures = [String]()
+        for (id, agent, enabled) in changes {
+            do {
+                try library.set(enabled, skill: id, agent: agent)
+                if let index = skills.firstIndex(where: { $0.id == id }) {
+                    skills[index].links[agent] = enabled ? .linked : .off
+                }
+            } catch { failures.append("\(id) · \(agent.info.name) · \(error.localizedDescription)") }
+        }
+        message = failures.isEmpty ? nil : "以下项目未完成：\n" + failures.joined(separator: "\n")
+    }
+}
+
+struct Preferences: View {
+    let book: Notebook
+    @State private var paths: Paths
+    @State private var message: String?
+    @State private var login = SMAppService.mainApp.status
     @AppStorage("ignoreBrowser") private var ignoreBrowser = false
 
     init(book: Notebook) {
@@ -19,201 +241,75 @@ struct Management: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Picker("管理", selection: $settings) {
-                    Text("Skills").tag(false)
-                    Text("设置").tag(true)
-                }.labelsHidden().pickerStyle(.segmented).fixedSize()
-                Spacer()
-                if !settings {
-                    TextField("搜索名称、描述或仓库", text: $search).textFieldStyle(.roundedBorder).frame(width: 242)
-                    Button(action: scan) { Image(systemName: "arrow.clockwise") }.help("刷新")
-                    copyMenu
-                }
-            }.padding(16)
-            Divider()
-            if settings { preferences } else { matrix }
-            if let message {
-                HStack {
-                    Text(message).textSelection(.enabled).foregroundStyle(.red)
-                    Spacer()
-                    Button("关闭") { self.message = nil }
-                }.padding()
-            }
-        }
-        .frame(minWidth: 840, minHeight: 520)
-        .onAppear(perform: scan)
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
-            if (note.object as? NSWindow)?.identifier?.rawValue == "management" { scan() }
-        }
-        .alert("复制直接链接？", isPresented: Binding(get: { copying != nil }, set: { if !$0 { copying = nil } }),
-               presenting: copying) { pair in
-            Button("取消", role: .cancel) {}
-            Button("复制", role: .destructive) {
-                change {
-                    for skill in skills where skill.links[pair.0] != .protected && skill.links[pair.1] != .protected {
-                        let enabled = skill.links[pair.0] == .linked
-                        if enabled != (skill.links[pair.1] == .linked) {
-                            try book.paths.skills.set(enabled, skill: skill.id, agent: pair.1)
-                        }
-                    }
-                }
-            }
-        } message: { pair in
-            Text("用 \(pair.0.info.name) 的直接链接替换 \(pair.1.info.name) 的配置，包括移除多余链接。跳过只读项。")
-        }
-    }
-
-    private var copyMenu: some View {
-        Menu("复制配置") {
-            ForEach(Agent.allCases) { from in
-                Menu("从 \(from.info.name) 复制到") {
-                    ForEach(Agent.allCases.filter { $0 != from }) { to in
-                        Button(to.info.name) { copying = (from, to) }
-                    }
-                }
-            }
-        }.fixedSize()
-    }
-
-    private var matrix: some View {
-        let filtered = skills.filter { skill in
-            search.isEmpty || [skill.name, skill.id, skill.description, skill.source ?? ""].contains {
-                $0.localizedCaseInsensitiveContains(search)
-            }
-        }
-        return VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                Text("\(filtered.count) 个 Skill").foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
-                ForEach(Agent.allCases) { agent in
-                    VStack(spacing: 5) {
-                        if let file = Bundle.main.url(forResource: agent.info.icon, withExtension: "svg", subdirectory: "AgentIcons"),
-                           let icon = NSImage(contentsOf: file) {
-                            Image(nsImage: icon).renderingMode(agent.info.icon.hasSuffix("template") ? .template : .original)
-                                .resizable().scaledToFit().frame(width: 18, height: 18)
-                        }
-                        Text(agent.info.name).font(.caption.weight(.medium))
-                    }.frame(width: 94).help(book.paths.agents[agent] ?? "")
-                }
-                Spacer().frame(width: 32)
-            }.padding(.horizontal, 20).padding(.vertical, 10)
-            Divider()
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(filtered) { skill in
-                        HStack(spacing: 0) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(skill.name).font(.headline).textSelection(.enabled)
-                                Text(skill.description).foregroundStyle(.secondary).lineLimit(2).help(skill.description)
-                                HStack {
-                                    if let source = skill.source { Text(source) }
-                                    if let date = skill.installed { Text(date, style: .date) }
-                                }.font(.caption).foregroundStyle(.tertiary)
-                            }.frame(maxWidth: .infinity, alignment: .leading).padding(.trailing, 12)
-                            ForEach(Agent.allCases) { cell(skill, $0).frame(width: 94) }
-                            Menu {
-                                Button("接入全部 Agent") {
-                                    change {
-                                        for agent in Agent.allCases where skill.links[agent] == .off {
-                                            try book.paths.skills.set(true, skill: skill.id, agent: agent)
-                                        }
-                                    }
-                                }
-                                Button("在访达中显示") {
-                                    NSWorkspace.shared.activateFileViewerSelecting([book.paths.skills.root.appendingPathComponent(skill.id)])
-                                }
-                            } label: { Image(systemName: "ellipsis.circle") }
-                                .menuIndicator(.hidden).menuStyle(.borderlessButton).fixedSize().frame(width: 32)
-                        }.padding(.vertical, 11)
-                        Divider()
-                    }
-                    if filtered.isEmpty {
-                        ContentUnavailableView(search.isEmpty ? "未找到 Skills，请检查正本目录" : "没有匹配的 Skill",
-                                               systemImage: "folder")
-                    }
-                }.padding(.horizontal, 20)
-            }.background(.background)
-            Divider()
-            HStack {
-                Text("开关只管理直接链接。OpenCode 也能从 Codex 和 Claude Code 的目录读取。")
-                Spacer()
-                Button("只读项 (\(readOnly.count))") { showReadOnly.toggle() }
-                    .popover(isPresented: $showReadOnly) {
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 8) {
-                                ForEach(readOnly, id: \.self) { Text($0).textSelection(.enabled) }
-                            }.padding()
-                        }.frame(width: 460, height: 200)
-                    }.disabled(readOnly.isEmpty)
-            }.padding(12).foregroundStyle(.secondary).font(.callout)
-        }
-    }
-
-    @ViewBuilder private func cell(_ skill: Skill, _ agent: Agent) -> some View {
-        if skill.links[agent] == .protected {
-            Image(systemName: "lock").foregroundStyle(.secondary).help("真实目录或其他链接，仅读取")
-        } else {
-            let sources = skill.inherited(agent).map(\.info.name).joined(separator: "、")
-            Toggle("\(skill.name) · \(agent.info.name)", isOn: Binding(
-                get: { skill.links[agent] == .linked },
-                set: { enabled in change { try book.paths.skills.set(enabled, skill: skill.id, agent: agent) } }
-            )).toggleStyle(.switch).controlSize(.small).labelsHidden()
-                .overlay(alignment: .bottom) {
-                    if !sources.isEmpty {
-                        Text("兼容读取").font(.caption2).foregroundStyle(.secondary).fixedSize().offset(y: 17)
-                    }
-                }.help(sources.isEmpty ? "管理直接链接" : "也可从 \(sources) 读取。单独禁用需在 OpenCode 的 permissions 中设置 deny。")
-        }
-    }
-
-    private var preferences: some View {
         Form {
-            Section("速记 · ⌥⌘N") {
-                Toggle("读取当前浏览器的网址和标题", isOn: Binding(get: { !ignoreBrowser }, set: { ignoreBrowser = !$0 }))
+            Section {
+                Toggle("登录时打开", isOn: Binding(get: { login == .enabled || login == .requiresApproval }, set: setLogin))
+                if login == .requiresApproval {
+                    Button("在系统设置中允许登录项…") { SMAppService.openSystemSettingsLoginItems() }
+                }
+            }
+            Section("速记（⌥⌘N）") {
+                Toggle("自动获取当前网页的标题和链接", isOn: Binding(get: { !ignoreBrowser }, set: { ignoreBrowser = !$0 }))
                 HStack {
-                    Text("授权辅助功能后，可自动附上选中文字。")
+                    Text("开启“辅助功能”权限后，速记时可自动附带选中的文字。")
                     Spacer()
-                    Button("打开辅助功能设置") {
+                    Button("打开系统设置…") {
                         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
                     }
                 }
-                Button("在访达中显示 slots.json") {
-                    book.loadSlots()
-                    NSWorkspace.shared.activateFileViewerSelecting([Paths.config])
+                HStack {
+                    Text("队列名称和默认处理时间保存在 slots.json 中。").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("编辑投递队列配置…") {
+                        book.loadSlots()
+                        if !NSWorkspace.shared.open(Paths.config) {
+                            message = book.slots.isEmpty ? book.message : "无法打开“slots.json”。"
+                        }
+                    }
                 }
             }
-            Section("目录") {
-                TextField("Vault 根目录", text: $paths.vault)
-                TextField("Skills 正本", text: $paths.library)
+            Section("文件夹位置") {
+                folder("知识库文件夹", $paths.vault)
+                folder("Skills 源文件夹", $paths.library)
                 ForEach(Agent.allCases) { agent in
-                    TextField(agent.info.name, text: Binding(get: { paths.agents[agent] ?? "" }, set: { paths.agents[agent] = $0 }))
+                    folder(agent.info.name, Binding(get: { paths.agents[agent] ?? "" }, set: { paths.agents[agent] = $0 }))
                 }
                 HStack {
-                    Text("切换目录不会迁移文件。").foregroundStyle(.secondary)
+                    Text("更改文件夹位置不会移动现有文件。").foregroundStyle(.secondary)
                     Spacer()
                     Button("恢复默认") { paths = Paths() }
-                    Button("应用") {
-                        do { try book.apply(paths); scan() }
+                    Button("存储") {
+                        do { try book.apply(paths); paths = book.paths; message = nil }
                         catch { message = error.localizedDescription }
-                    }.disabled(paths == book.paths)
+                    }.disabled(paths == book.paths || book.writing != nil)
                 }
             }
-        }.formStyle(.grouped)
+            if let message { Text(message).foregroundStyle(.red) }
+        }.formStyle(.grouped).frame(width: 600, height: 600)
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                login = SMAppService.mainApp.status
+            }
     }
 
-    private func scan() {
-        do {
-            (skills, readOnly) = try book.paths.skills.scan()
-            message = nil
-        } catch {
-            skills = []
-            message = error.localizedDescription
+    private func folder(_ label: String, _ value: Binding<String>) -> some View {
+        LabeledContent(label) {
+            TextField(label, text: value).labelsHidden().truncationMode(.middle)
+            Button("选择…") {
+                let panel = NSOpenPanel()
+                panel.canChooseDirectories = true
+                panel.canChooseFiles = false
+                panel.directoryURL = Paths.url(value.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines))
+                if panel.runModal() == .OK, let url = panel.url { value.wrappedValue = url.path }
+            }
         }
     }
 
-    private func change(_ action: () throws -> Void) {
-        do { try action(); scan() }
-        catch { scan(); message = error.localizedDescription }
+    private func setLogin(_ enabled: Bool) {
+        let service = SMAppService.mainApp
+        do {
+            if enabled { try service.register() } else { try service.unregister() }
+            message = nil
+        } catch { message = error.localizedDescription }
+        login = service.status
     }
 }

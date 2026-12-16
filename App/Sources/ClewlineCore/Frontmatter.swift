@@ -13,9 +13,11 @@ struct Frontmatter {
 
     init(_ markdown: String) throws {
         newline = markdown.hasPrefix("---\r\n") ? "\r\n" : "\n"
+        let delimiter = newline + "---"
         guard markdown.hasPrefix("---" + newline),
-              let end = markdown.range(of: newline + "---" + newline)
-        else { throw ClewlineError("缺少完整的 Markdown frontmatter") }
+              let end = markdown.range(of: delimiter + newline) ??
+                  markdown.range(of: delimiter, options: [.backwards, .anchored])
+        else { throw ClewlineError("记录文件缺少完整的头部属性信息。") }
         lines = Array(markdown[..<end.lowerBound].components(separatedBy: newline).dropFirst())
         body = String(markdown[end.upperBound...])
     }
@@ -57,9 +59,26 @@ struct Frontmatter {
         return ["slot: " + (try quoted(delivery.slot)), "process_at: " + timestamp(delivery.date)]
     }
 
-    mutating func schedule(_ delivery: Delivery?) throws -> String {
-        guard self["processed_at"] == nil else { throw ClewlineError("Facet 已处理这条记录，无法再修改投递。") }
-        lines.removeAll { $0.hasPrefix("slot:") || $0.hasPrefix("process_at:") }
+    mutating func schedule(_ delivery: Delivery?, retry: Bool) throws -> String {
+        var keys = ["slot:", "process_at:"]
+        if retry {
+            guard delivery != nil, self["processed_at"] != nil, self["error"] != nil else {
+                throw ClewlineError("记录状态已更改，无法重新投递。")
+            }
+            keys += ["processed_at:", "error:", "result:"]
+        } else if self["processed_at"] != nil {
+            throw ClewlineError("这条记录已处理，无法更改投递。")
+        }
+        var removingBlock = false
+        lines.removeAll { line in
+            if line.isEmpty { return false }
+            if line.hasPrefix(" ") { return removingBlock }
+            removingBlock = false
+            guard let key = keys.first(where: line.hasPrefix) else { return false }
+            let value = line.dropFirst(key.count).trimmingCharacters(in: .whitespaces)
+            removingBlock = value.hasPrefix("|") || value.hasPrefix(">")
+            return true
+        }
         lines += try Self.deliveryLines(delivery)
         return (["---"] + lines + ["---", body]).joined(separator: newline)
     }

@@ -51,19 +51,23 @@ extension Notebook {
         if let data = board.data(forType: DropView.recordType) {
             guard let record = records.first(where: { $0.id.path == String(decoding: data, as: UTF8.self) }),
                   record.state == .pending || record.state == .saved else {
-                message = "这条记录已处理或已移除。"
+                message = "这条记录已处理或不存在。"
                 return
             }
             propose(.record(record), to: slot)
             return
         }
         guard (board.pasteboardItems?.count ?? 0) <= 1 else {
-            message = "请一次拖入一项。"
+            message = "一次只能拖入一项内容。"
             return
         }
         var draft = Draft()
         draft.source = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
         if let file = board.string(forType: .fileURL).flatMap(URL.init(string:)), file.isFileURL {
+            guard let file = (file as NSURL).filePathURL else {
+                message = "无法获取文件路径，请重新拖入文件。"
+                return
+            }
             draft.file = file
             draft.type = "file"
             draft.title = file.lastPathComponent
@@ -80,7 +84,7 @@ extension Notebook {
                 draft.url = text
             }
         }
-        guard draft.hasContent else { message = "请拖入文字、网址或文件。"; return }
+        guard draft.hasContent else { message = "请拖入文字、链接或文件。"; return }
         propose(.draft(draft), to: slot)
     }
 }

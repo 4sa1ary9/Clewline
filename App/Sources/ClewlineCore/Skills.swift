@@ -23,7 +23,7 @@ package struct Skill: Identifiable, Sendable {
     package let description: String
     package let source: String?
     package let installed: Date?
-    package let links: [Agent: LinkState]
+    package var links: [Agent: LinkState]
 
     package func inherited(_ agent: Agent) -> [Agent] {
         agent.info.reads.filter { links[$0] == .linked }
@@ -39,11 +39,6 @@ package struct SkillLibrary: Sendable {
         self.root = root
         self.directories = directories
         self.codexLegacy = codexLegacy
-    }
-
-    private struct Lock: Decodable {
-        struct Entry: Decodable { let source: String?; let installedAt: String? }
-        let skills: [String: Entry]
     }
 
     private var files: FileManager { .default }
@@ -62,10 +57,17 @@ package struct SkillLibrary: Sendable {
         return .linked
     }
 
-    package func scan() throws -> (skills: [Skill], readOnly: [String]) {
+    package func scan() throws -> (skills: [Skill], readOnly: [String], issues: [String]) {
         let lock = root.appendingPathComponent(".skill-lock.json")
-        let metadata = files.fileExists(atPath: lock.path) ?
-            try JSONDecoder().decode(Lock.self, from: Data(contentsOf: lock)).skills : [:]
+        var issues = [String]()
+        var metadata = [String: Any]()
+        if files.fileExists(atPath: lock.path) {
+            do {
+                let json = try JSONSerialization.jsonObject(with: Data(contentsOf: lock)) as? [String: Any]
+                guard let items = json?["skills"] as? [String: Any] else { throw ClewlineError("来源信息格式无效。") }
+                metadata = items
+            } catch { issues.append(".skill-lock.json · \(error.localizedDescription)") }
+        }
         var skills = [Skill]()
         var readOnly = [String]()
         var links = [Agent: [String: URL]]()
@@ -80,8 +82,13 @@ package struct SkillLibrary: Sendable {
             let file = folder.appendingPathComponent("SKILL.md")
             guard files.fileExists(atPath: file.path),
                   try folder.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else { continue }
-            let markdown = try String(contentsOf: file, encoding: .utf8)
-            let header = try? Frontmatter(markdown)
+            let header: Frontmatter?
+            do { header = try Frontmatter(String(contentsOf: file, encoding: .utf8)) }
+            catch {
+                issues.append("\(id)/SKILL.md · \(error.localizedDescription)")
+                header = nil
+            }
+            let entry = metadata[id] as? [String: Any]
             var states = [Agent: LinkState]()
             for agent in Agent.allCases {
                 if let link = links[agent]?[id] {
@@ -89,18 +96,19 @@ package struct SkillLibrary: Sendable {
                     if states[agent] == .linked { links[agent]?[id] = nil }
                 } else { states[agent] = .off }
             }
-            skills.append(Skill(id: id, name: header?["name"] ?? id, description: header?["description"] ?? "缺少描述",
-                                source: metadata[id]?.source, installed: parseDate(metadata[id]?.installedAt), links: states))
+            skills.append(Skill(id: id, name: header?["name"] ?? id, description: header?["description"] ?? "暂无简介",
+                                source: entry?["source"] as? String,
+                                installed: parseDate(entry?["installedAt"] as? String), links: states))
         }
         for (agent, paths) in links {
             readOnly += paths.values.map { "\(agent.info.name) · \($0.path)" }
         }
-        return (skills.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }, readOnly.sorted())
+        return (skills.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }, readOnly.sorted(), issues)
     }
 
     package func set(_ enabled: Bool, skill id: String, agent: Agent) throws {
         guard let directory = directories[agent], !id.isEmpty, !id.hasPrefix("."), !id.contains("/") else {
-            throw ClewlineError("无效的 Skill 或 Agent 目录。")
+            throw ClewlineError("Skill 名称或 Agent 文件夹路径无效。")
         }
         let library = root.resolvingSymlinksInPath().path
         let path = directory.resolvingSymlinksInPath().path
@@ -108,7 +116,7 @@ package struct SkillLibrary: Sendable {
         guard path != library, !path.hasPrefix(library + "/"),
               try target.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true,
               files.fileExists(atPath: target.appendingPathComponent("SKILL.md").path) else {
-            throw ClewlineError("请检查 Skills 正本和 Agent 目录，不能修改正本。")
+            throw ClewlineError("Agent 文件夹不能与 Skills 源文件夹重叠，请检查设置。")
         }
         let link = directory.appendingPathComponent(id)
         if enabled {
@@ -116,7 +124,7 @@ package struct SkillLibrary: Sendable {
             try files.createSymbolicLink(at: link, withDestinationURL: target)
         } else {
             guard try state(link, target: target) == .linked else {
-                throw ClewlineError("\(id) 不是指向该 Skill 正本的软链接，已保留。")
+                throw ClewlineError("“\(id)”不是由 Clewline 管理的项目，已保留原样。")
             }
             guard unlink(link.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         }

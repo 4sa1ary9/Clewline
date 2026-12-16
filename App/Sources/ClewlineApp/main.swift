@@ -6,6 +6,8 @@ final class FloatingPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     var escape: () -> Void = {}
     var submit: ((Bool) -> Void)?
+    var pasteImage: (() -> Bool)?
+    var deliveryKey: ((NSEvent) -> Bool)?
 
     init(content: some View) {
         super.init(contentRect: .zero, styleMask: [.nonactivatingPanel, .titled, .fullSizeContentView],
@@ -30,6 +32,13 @@ final class FloatingPanel: NSPanel {
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection([.command, .option, .shift, .control])
+        if (firstResponder as? NSTextView)?.hasMarkedText() == true {
+            return super.performKeyEquivalent(with: event)
+        }
+        if flags == .command {
+            if event.keyCode == kVK_ANSI_V, pasteImage?() == true { return true }
+            if deliveryKey?(event) == true { return true }
+        }
         if event.keyCode == kVK_Return, flags == .command || flags == [.shift, .command], let submit {
             submit(flags.contains(.shift))
             return true
@@ -38,10 +47,10 @@ final class FloatingPanel: NSPanel {
     }
 
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .keyDown, event.keyCode == kVK_Escape,
-           (firstResponder as? NSTextView)?.hasMarkedText() != true {
-            escape()
-            return
+        if event.type == .keyDown, (firstResponder as? NSTextView)?.hasMarkedText() != true {
+            if event.keyCode == kVK_Escape { escape(); return }
+            if event.modifierFlags.intersection([.command, .option, .shift, .control]).isEmpty,
+               deliveryKey?(event) == true { return }
         }
         super.sendEvent(event)
     }
@@ -55,7 +64,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var quick = FloatingPanel(content: QuickEntry(book: book))
     private var management: NSWindow?
     private var hotKey: EventHotKeyRef?
-    private var capture: Task<Void, Never>?
+    private var feedback: Task<Void, Never>?
+    private var settings: NSWindow?
     private var clickMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -63,21 +73,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         book.showManagement = { [weak self] in self?.manage() }
         book.showQuick = { [weak self] in self?.toggleQuick() }
         book.closeMenu = { [weak self] in self?.menu.orderOut(nil) }
+        book.showSettings = { [weak self] in self?.openSettings() }
+        book.saved = { [weak self] in self?.showCheckmark() }
         book.closeQuick = { [weak self] in
             guard let self else { return }
-            capture?.cancel()
             quick.orderOut(nil)
-            if !book.quick.hasContent { book.quick.source = "" }
-            book.choosing = false
+            if !book.quick.hasInput {
+                book.removeContext()
+                book.quick = Draft()
+            }
+            book.quickChoice = nil
             book.quickError = nil
+            Task {
+                do { try await book.persistDraft() }
+                catch { book.quickError = "无法存储草稿。\(error.localizedDescription)" }
+            }
         }
-        menu.escape = { [weak self] in
-            if self?.book.payload != nil { self?.book.payload = nil }
-            else { self?.book.closeMenu() }
+        menu.escape = { [weak book] in
+            guard let book, book.writing == nil else { return }
+            if book.payload != nil { book.payload = nil }
+            else { book.closeMenu() }
         }
-        quick.escape = { [weak self] in self?.book.closeQuick() }
+        quick.escape = { [weak book] in
+            guard let book, !book.savingQuick else { return }
+            if book.quickChoice != nil { book.quickChoice = nil }
+            else { book.closeQuick() }
+        }
+        menu.deliveryKey = { [weak book] event in
+            guard let book, book.payload != nil, book.writing == nil else { return false }
+            return book.menuChoice.handle(event, slots: book.slots, save: book.deliver)
+        }
+        quick.deliveryKey = { [weak book] event in
+            guard let book, let choice = book.quickChoice, book.writing == nil else { return false }
+            return choice.handle(event, slots: book.slots, save: book.saveQuick)
+        }
+        quick.pasteImage = { [weak book] in book?.pasteImage() ?? false }
         quick.submit = { [weak book] send in
-            guard let book, !book.choosing, book.quick.hasContent else { return }
+            guard let book, book.quickChoice == nil else { return }
             if send { book.chooseQuick() } else { book.saveQuick() }
         }
         if let button = item.button {
@@ -100,9 +132,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             guard let self else { return }
             if menu.isVisible { book.closeMenu() }
-            if quick.isVisible { book.closeQuick() }
+            if quick.isVisible, !book.savingQuick { book.closeQuick() }
         }
         registerHotKey()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        Task {
+            await book.writing?.value
+            do {
+                try await book.persistDraft()
+                sender.reply(toApplicationShouldTerminate: true)
+            } catch {
+                book.quickError = "无法存储草稿。\(error.localizedDescription)"
+                if !quick.isVisible { toggleQuick() }
+                sender.reply(toApplicationShouldTerminate: false)
+            }
+        }
+        return .terminateLater
+    }
+
+    private func showCheckmark() {
+        feedback?.cancel()
+        item.button?.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: "已保存")
+        feedback = Task {
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            item.button?.image = NSImage(systemSymbolName: "tray.and.arrow.down", accessibilityDescription: "Clewline")
+        }
     }
 
     private func registerHotKey() {
@@ -114,7 +170,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let key = EventHotKeyID(signature: 0x434C4557, id: 1)
         if installed != noErr || RegisterEventHotKey(UInt32(kVK_ANSI_N), UInt32(cmdKey | optionKey),
                                                       key, GetApplicationEventTarget(), 0, &hotKey) != noErr {
-            book.hotKeyError = "无法注册 ⌥⌘N，请检查快捷键冲突。"
+            book.hotKeyError = "快捷键 ⌥⌘N 已被其他应用占用，无法启用。"
         }
     }
 
@@ -125,11 +181,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func presentMenu(dragging: Bool) {
         guard let button = item.button, let window = button.window else { return }
+        guard !book.savingQuick else { return }
         if quick.isVisible { book.closeQuick() }
         book.filter = nil
-        book.payload = nil
         book.focus += 1
-        book.loadSlots()
+        if book.payload == nil { book.loadSlots() }
         book.refresh()
         let anchor = window.convertToScreen(button.convert(button.bounds, to: nil))
         let visible = window.screen?.visibleFrame ?? anchor
@@ -140,10 +196,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func toggleQuick() {
+        guard !book.savingQuick else { return }
         if quick.isVisible { book.closeQuick(); return }
         let source = NSWorkspace.shared.frontmostApplication
         book.closeMenu()
-        if !book.quick.hasContent, book.quick.source.isEmpty, let source, source.processIdentifier != getpid() {
+        if !book.quick.hasInput, let source, source.processIdentifier != getpid() {
             captureSource(source)
         }
         let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
@@ -159,27 +216,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let pid = app.processIdentifier
         let id = UserDefaults.standard.bool(forKey: "ignoreBrowser") ? "" : app.bundleIdentifier ?? ""
         book.quick.source = name
-        capture = Task {
-            let selection = await Task.detached { Capture.selection(pid: pid) }.value
-            guard !Task.isCancelled, book.quick.source == name else { return }
-            book.quick.selection = selection
-            do {
-                let page = try await Task.detached { try Capture.browser(id) }.value
-                guard !Task.isCancelled, book.quick.source == name, let page else { return }
-                book.quick.url = page.url
-                book.quick.title = page.title
-            } catch {
-                if !Task.isCancelled, book.quick.source == name { book.quickError = error.localizedDescription }
+        book.capture = Task {
+            let selection = Task.detached { Capture.selection(pid: pid) }
+            let browser = Task.detached { try Capture.browser(id) }
+            let text = await selection.value
+            guard !Task.isCancelled else { return }
+            book.quick.selection = text
+            let result = await browser.result
+            guard !Task.isCancelled else { return }
+            book.capture = nil
+            switch result {
+            case .success(let page):
+                book.quick.url = page?.url ?? ""
+                book.quick.title = page?.title ?? ""
+            case .failure(let error): book.quickError = error.localizedDescription
             }
         }
+    }
+
+    @objc private func openSettings() {
+        guard !book.savingQuick else { return }
+        book.closeMenu()
+        if quick.isVisible { book.closeQuick() }
+        if settings == nil {
+            let window = NSWindow(contentViewController: NSHostingController(rootView: Preferences(book: book)))
+            window.title = "设置"
+            window.styleMask = [.titled, .closable]
+            window.isReleasedWhenClosed = false
+            window.center()
+            settings = window
+        }
+        NSApp.activate()
+        settings?.makeKeyAndOrderFront(nil)
     }
 
     private func manage() {
         book.closeMenu()
         if management == nil {
-            let window = NSWindow(contentViewController: NSHostingController(rootView: Management(book: book)))
+            let controls = SkillControls()
+            let window = NSWindow(contentViewController: NSHostingController(rootView: Management(book: book, controls: controls)))
+            let toolbar = NSToolbar(identifier: "Skills")
+            toolbar.delegate = controls
+            toolbar.displayMode = .iconOnly
+            window.toolbar = toolbar
             window.identifier = .init("management")
-            window.title = "Clewline"
+            window.title = "Skills"
             window.setContentSize(.init(width: 940, height: 640))
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
             window.isReleasedWhenClosed = false
@@ -194,6 +275,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let main = NSMenu()
         let application = main.addItem(withTitle: "Clewline", action: nil, keyEquivalent: "")
         application.submenu = NSMenu()
+        application.submenu?.addItem(withTitle: "设置…", action: #selector(openSettings), keyEquivalent: ",").target = self
+        application.submenu?.addItem(.separator())
         application.submenu?.addItem(withTitle: "退出 Clewline", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         let edit = main.addItem(withTitle: "编辑", action: nil, keyEquivalent: "")
         edit.submenu = NSMenu(title: "编辑")

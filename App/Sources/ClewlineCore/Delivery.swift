@@ -41,10 +41,11 @@ package struct Slot: Codable, Identifiable, Hashable, Sendable {
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             try encoder.encode(defaults).write(to: file, options: .withoutOverwriting)
         }
-        let slots = try JSONDecoder().decode([Slot].self, from: Data(contentsOf: file))
-        guard !slots.isEmpty, Set(slots.map(\.id)).count == slots.count,
+        let data = try Data(contentsOf: file)
+        guard let slots = try? JSONDecoder().decode([Slot].self, from: data),
+              !slots.isEmpty, Set(slots.map(\.id)).count == slots.count,
               slots.allSatisfy({ !$0.id.isEmpty && !$0.name.isEmpty && $0.defaultTime != .custom })
-        else { throw ClewlineError("请检查 slots.json 的槽名、唯一 ID 和默认时间。") }
+        else { throw ClewlineError("投递队列配置无效，请检查 slots.json 中的名称、唯一 ID 和默认时间。") }
         return slots
     }
 }

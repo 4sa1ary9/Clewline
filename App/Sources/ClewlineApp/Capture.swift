@@ -45,7 +45,7 @@ enum Capture {
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
-            throw ClewlineError("未读取网页，请检查「隐私与安全性 → 自动化」，或在设置关闭网页读取。")
+            throw ClewlineError("无法获取当前网页。请在系统设置的“隐私与安全性”>“自动化”中允许 Clewline，或在设置中关闭此项。")
         }
         let parts = String(decoding: data, as: UTF8.self).split(separator: "\n", maxSplits: 1)
         guard parts.count == 2 else { return nil }

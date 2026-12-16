@@ -32,7 +32,8 @@ private func fixture(_ filename: String) throws -> URL {
         draft.text = "保留原文\n---\n第二段"
         draft.selection = "引用\n文字"
         draft.reason = "方案 A: \"快\"\n# 成本低"
-        draft.review = parseDate("2027-01-01T09:00:00+08:00")
+        let review = try #require(Calendar(identifier: .gregorian).date(from: DateComponents(year: 2027, month: 1, day: 1, hour: 9)))
+        draft.review = review
         let now = try #require(parseDate("2026-12-16T09:00:00+08:00"))
         let file = try store.save(draft, now: now)
         let second = try store.save(draft, now: now)
@@ -41,7 +42,8 @@ private func fixture(_ filename: String) throws -> URL {
         let header = try Frontmatter(String(contentsOf: file, encoding: .utf8))
         #expect(header["reason"] == draft.reason)
         #expect(header["slot"] == nil)
-        #expect(parseDate(header["review_at"]) == draft.review)
+        #expect(header["review_at"] == "2027-01-01")
+        #expect(try store.recent(now: now).records.first?.review == Calendar.current.startOfDay(for: review))
         #expect(header.body == draft.text + "\n\n> 引用\n> 文字\n")
         let january = try #require(parseDate("2027-01-15T09:00:00Z"))
         let records = try store.recent(now: january).records
@@ -77,15 +79,28 @@ private func fixture(_ filename: String) throws -> URL {
         }
         let note = vault.appendingPathComponent("成果.md")
         try Data().write(to: note)
-        try writeback("result: \"[[成果]]\" # Facet 写回")
+        try writeback("result: \"[[成果#标题]]\" # Facet 写回")
         #expect(try current().state == .processed)
         #expect(try current().resultFile(in: vault).path == note.resolvingSymlinksInPath().path)
         #expect(throws: ClewlineError.self) { try store.update(file, delivery: nil) }
         try writeback("result: \"[[../外部]]\"")
         #expect(throws: ClewlineError.self) { try current().resultFile(in: vault) }
-        try writeback("error: 处理失败")
+        let retry = Delivery(slot: "knowledge", date: now.addingTimeInterval(600))
+        #expect(throws: ClewlineError.self) { try store.update(file, delivery: retry, retry: true) }
+        try writeback("error: |\n  处理失败\n  详情\nresult: 旧结果")
         #expect(try current().state == .failed)
-        #expect(throws: ClewlineError.self) { try store.update(file, delivery: Delivery(slot: "later", date: now)) }
+        #expect(throws: ClewlineError.self) { try store.update(file, delivery: nil) }
+        #expect(throws: ClewlineError.self) { try store.update(file, delivery: retry) }
+        try store.update(file, delivery: retry, retry: true)
+        let retried = try current()
+        #expect(retried.state == .pending)
+        #expect(retried.slot == retry.slot)
+        #expect(retried.processAt == retry.date)
+        #expect(retried.error == nil && retried.result == nil)
+        let content = try String(contentsOf: file, encoding: .utf8)
+        #expect(!content.contains("processed_at:") && !content.contains("详情"))
+        #expect(content.contains("extra: keep # 原样保留"))
+        #expect(throws: ClewlineError.self) { try store.update(file, delivery: retry, retry: true) }
     }
 }
 
@@ -148,8 +163,8 @@ private func fixture(_ filename: String) throws -> URL {
         try original.replacingOccurrences(of: "\n", with: "\r\n").write(to: file, atomically: true, encoding: .utf8)
         try store.update(file, delivery: nil)
         let updated = try String(contentsOf: file, encoding: .utf8)
-        #expect(updated.hasSuffix("---\r\n" + draft.url + "\r\n"))
-        #expect(try store.recent().records.first?.title == draft.title)
+        #expect(updated.hasSuffix("---\r\n" + draft.text + "\r\n"))
+        #expect(try store.recent().records.first?.title == draft.text)
     }
 }
 
@@ -189,5 +204,81 @@ private func fixture(_ filename: String) throws -> URL {
         let nested = SkillLibrary(root: root, directories: [.codex: target])
         #expect(throws: ClewlineError.self) { try nested.set(true, skill: "note", agent: .codex) }
         #expect(files.fileExists(atPath: target.appendingPathComponent("SKILL.md").path))
+    }
+}
+
+@Test func recordTitlesAndLegacyReview() throws {
+    let created = "2026-01-01T08:00:00+08:00"
+    func read(_ body: String, fields: String = "", name: String = "my-awesome-article") throws -> Record {
+        let header = try Frontmatter("---\ncreated: \(created)\n\(fields)---" + body)
+        return try Record(file: URL(fileURLWithPath: "/\(name).md"), header: header)
+    }
+    let page = "title: 网页\n"
+    #expect(try read("\n正文", fields: page + "conclusion: 决定\n").title == "决定")
+    #expect(try read("\n\n 我的想法！\n第二行\n> 引用", fields: page).title == "我的想法！")
+    #expect(try read("\n> 第一句。第二句", fields: page).title == "第一句。")
+    #expect(try read("", fields: page).title == "网页")
+    #expect(try Frontmatter("---\r\nname: no-newline\r\n---")["name"] == "no-newline")
+    #expect(try Frontmatter("---\nkey: value\n---\n正文\n---").body == "正文\n---")
+    #expect(try read("\n![[dir/报告.pdf]]").title == "报告.pdf")
+    #expect(try read("").title == "my-awesome-article")
+    #expect(try read("", name: "20261216-123456-my-note").title == "my note")
+    #expect(try read("", fields: "review_at: \(created)\n").review == parseDate(created))
+}
+
+@Test func draftExcludesCaptureAndKeepsDecisionAndImages() throws {
+    try temporary { vault in
+        var draft = Draft()
+        draft.source = "Safari"
+        draft.url = "https://example.org"
+        draft.title = "网页"
+        #expect(draft.hasContent && !draft.hasInput)
+        let store = RecordStore(vault: vault)
+        let link = try store.save(draft)
+        #expect(try Frontmatter(String(contentsOf: link, encoding: .utf8))["url"] == draft.url)
+        draft.url = ""
+        draft.selection = "引用"
+        #expect(draft.hasContent && !draft.hasInput)
+        let quote = try store.save(draft)
+        #expect(try Frontmatter(String(contentsOf: quote, encoding: .utf8)).body == "> 引用\n")
+        draft.url = "https://example.org"
+        draft.conclusion = "保留"
+        draft.type = "idea"
+        #expect(draft.hasInput)
+        draft.images = [Data([1, 2]), Data([3])]
+        let restored = try PropertyListDecoder().decode(Draft.self, from: PropertyListEncoder().encode(draft))
+        #expect(restored.source.isEmpty && restored.url.isEmpty && restored.title.isEmpty && restored.selection.isEmpty)
+        let file = try store.save(restored)
+        let snapshot = try store.recent()
+        #expect(snapshot.issues.isEmpty)
+        #expect(snapshot.records.count == 3)
+        let saved = try #require(snapshot.records.first { $0.id.resolvingSymlinksInPath() == file.resolvingSymlinksInPath() })
+        #expect(saved.title == draft.conclusion)
+        for (index, data) in draft.images.enumerated() {
+            let image = file.deletingPathExtension().appendingPathComponent("截图-\(index + 1).png")
+            #expect(try Data(contentsOf: image) == data)
+            #expect(try String(contentsOf: file, encoding: .utf8).contains("![[\(image.deletingLastPathComponent().lastPathComponent)/\(image.lastPathComponent)]]"))
+        }
+    }
+}
+
+@Test func skillScanIsolatesBrokenFiles() throws {
+    try temporary { root in
+        let library = SkillLibrary(root: root, directories: [:])
+        for id in ["note", "broken"] {
+            let folder = root.appendingPathComponent(id)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            let data = id == "note" ? try Data(contentsOf: fixture("SKILL.md")) : Data([0xff])
+            try data.write(to: folder.appendingPathComponent("SKILL.md"))
+        }
+        let lock = root.appendingPathComponent(".skill-lock.json")
+        try Data(#"{"skills":{"note":{"source":"example/tools"},"broken":1}}"#.utf8).write(to: lock)
+        let partial = try library.scan()
+        #expect(partial.skills.first { $0.name == "Quick Note" }?.source == "example/tools")
+        #expect(partial.issues.count == 1)
+        try Data("{".utf8).write(to: lock)
+        let snapshot = try library.scan()
+        #expect(snapshot.skills.map(\.name) == ["broken", "Quick Note"])
+        #expect(snapshot.issues.count == 2)
     }
 }

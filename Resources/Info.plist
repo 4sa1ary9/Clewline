@@ -14,6 +14,6 @@
     <key>CFBundleVersion</key><string>1</string>
     <key>LSUIElement</key><true/>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
-    <key>NSAppleEventsUsageDescription</key><string>速记时读取当前浏览器标签页的网址和标题。</string>
+    <key>NSAppleEventsUsageDescription</key><string>速记时自动获取当前网页的标题和链接。</string>
 </dict>
 </plist>

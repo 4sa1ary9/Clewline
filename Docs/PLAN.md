@@ -32,7 +32,7 @@ Mac 菜单栏小工具，面向本机单用户，主要应对 ADHD 的注意力�
 |---|---|---|
 | 速记浮窗 | 最高 | 全局快捷键呼出的 `NSPanel`，不切桌面、不占 Dock；只有输入框和少量可选项，没有历史列表和红点 |
 | 菜单栏面板 | 高 | 拖内容到图标时展开各个槽；单击图标看最近记录和各槽的处理状态；调用链路以后作为面板里的第二页 |
-| 管理窗 | 低 | 普通窗口，放 Skills 矩阵和设置，平时不出现 |
+| 管理窗 | 低 | Skills 矩阵和设置各用一个独立窗口，平时不出现 |
 
 ## 3. 速记（M1）
 
@@ -48,9 +48,12 @@ Mac 菜单栏小工具，面向本机单用户，主要应对 ADHD 的注意力�
 
 ### 3.1 本机使用和权限
 
-- 按 `⌥⌘N` 呼出或收起速记。用 Carbon `RegisterEventHotKey` 注册组合键，无需输入监控或辅助功能。冲突时，单击菜单栏图标仍可打开速记。草稿在本次运行期间保留，退出应用会丢弃未保存的草稿。
+- 按 `⌥⌘N` 呼出或收起速记。用 Carbon `RegisterEventHotKey` 注册组合键，无需输入监控或辅助功能。冲突时，单击菜单栏图标仍可打开速记。从菜单栏面板「⋯」→「设置…」（`⌘,`）可开启「登录时打开」。
+- 选区和网页并行采集。只有链接或选中文字也能保存。保存会等待本次采集结束，成功后菜单栏图标显示约一秒对勾，不发通知。
+- 没有主动输入时收起浮窗，清空自动上下文，下次重新采集。有输入时保留当时的上下文，收起或正常退出时将正文、类型、已填决策字段、复查日期和粘贴的图片存入 `~/Library/Application Support/Clewline/draft.plist`，保存成功后清除。来源、网址、网页标题和选区不随草稿写盘。切换类型保留已填决策字段。
+- 用 `⌘V` 粘贴截图，保存时与拖入的文件一样写入同名附件目录。
 - 保存、投递和拖放独立于上下文权限。首次访问 Vault 所在的“文稿”文件夹时，若 macOS 询问，点“允许”。之后可在系统设置 → 隐私与安全性 → [文件与文件夹](https://support.apple.com/zh-cn/guide/mac-help/mchld5a35146/mac) 中调整。
-- Safari、Safari 技术预览版、Chrome、Edge、Brave 和 Chromium 通过 Apple Events 读取当前标签页。首次在对应浏览器中速记时点“允许”，或到隐私与安全性 → [自动化](https://support.apple.com/zh-cn/guide/mac-help/mchl108e1718/mac) → Clewline 勾选浏览器。可在管理窗的设置里关闭。无需开启浏览器的 JavaScript 自动化。
+- Safari、Safari 技术预览版、Chrome、Edge、Brave 和 Chromium 通过 Apple Events 读取当前标签页。首次在对应浏览器中速记时点“允许”，或到隐私与安全性 → [自动化](https://support.apple.com/zh-cn/guide/mac-help/mchl108e1718/mac) → Clewline 勾选浏览器。可在设置里关闭。无需开启浏览器的 JavaScript 自动化。
 - 选中文字只从前台应用的 `AXSelectedText` 读取。需要时到隐私与安全性 → [辅助功能](https://support.apple.com/zh-cn/guide/mac-help/mh43185/mac) 添加并开启 Clewline。未授权或应用不提供选区时跳过，不模拟复制，不改剪贴板。选区作为 Markdown 引用附在正文后面，保存前可以一键移除全部上下文。
 
 ## 4. 中转槽（M1）
@@ -61,7 +64,7 @@ Mac 菜单栏小工具，面向本机单用户，主要应对 ADHD 的注意力�
 | S02 | 能拖的内容：选中的文字、网址、文件（PDF、图片、Markdown）、面板里的记录 | 用户 + 补充 |
 | S03 | 投递时选择处理时间：立即、今晚、明早、自定义；默认立即 | 用户 |
 | S04 | 槽由配置决定，例如「融入知识库」「存入全局记忆」「稍后读」，各有默认的处理方式 | 用户 + 补充 |
-| S05 | 面板显示每个槽的待处理、已处理、失败数量；尚未处理的可以改时间或撤回 | 补充 |
+| S05 | 面板显示每个槽的待处理、已处理、失败数量；待处理记录可更改或取消投递，失败记录可手动重新投递 | 补充 |
 | S06 | 已处理的条目能跳到处理结果（Facet 写回的笔记路径） | 补充 |
 
 槽配置 `~/Library/Application Support/Clewline/slots.json`：
@@ -74,9 +77,11 @@ Mac 菜单栏小工具，面向本机单用户，主要应对 ADHD 的注意力�
 ]
 ```
 
-首次打开面板或选择投递时生成上面的配置。修改后重新打开即可加载。槽的 `defaultTime` 可用 `now`（缺省）、`tonight`（本地 20:00，已过则立即）、`tomorrow`（次日 09:00）。投递时也可以自选日期和时间。
+首次打开面板或选择投递时生成上面的配置。修改后重新打开即可加载。槽的 `defaultTime` 可用 `now`（缺省）、`tonight`（本地 20:00，已过则立即）、`tomorrow`（次日 09:00）。投递时也可以自选日期和时间。手动选过时间或更改已有投递时，切换槽保留原时间。
 
-单击槽查看本月和上月该槽的所有记录，未筛选时只显示最近 20 条。文件拖入后复制到同名附件目录，原文件不移动。删除需确认，Markdown 记录进入废纸篓，保留附件和处理结果。撤回移除 `slot` 和 `process_at`，保留原记录。
+界面上称槽为「队列」。在速记浮窗按 `⇧⌘↩` 或从菜单栏面板进入投递选择，按住 `⌘` 并输入卡片编号选槽，左右键选时间，预览实际处理时间，按 `↩` 确认。按 `Esc` 返回编辑或列表。
+
+单击槽查看本月和上月该槽的所有记录，未筛选时只显示最近 20 条。标题依次取决策结论、正文首行、引用首句、网页标题或附件名。仅未处理的记录可拖动。拖入文件时按真实路径复制到同名附件目录，原文件不移动。复制和记录写入在后台执行，出错保留待投递内容并提示。删除需确认，Markdown 记录进入废纸篓，保留附件和处理结果。取消投递保留原记录。
 
 ## 5. 数据：记录库（Clewline 与 Facet 的约定）
 
@@ -94,21 +99,24 @@ created: 2026-12-15T21:30:00+08:00
 source: Safari                 # 来源应用
 url: https://…
 title: …
-# 决策类可选：options、conclusion、reason、review_at
+# 决策类可选：options、conclusion、reason
+review_at: 2026-12-22           # 可选，只写 YYYY-MM-DD，读取兼容旧时间戳
 # 投递后才有：
 slot: knowledge
 process_at: 2026-12-16T09:00:00+08:00
 # Facet 处理后写回：
 processed_at: 2026-12-16T09:01:12+08:00
-result: "[[llm/wiki/…]]"       # 失败时改写 error
+result: "[[artificial-intelligence/wiki/llm/某概念]]"  # 失败时改写 error
 ---
 正文
 ```
 
 - **Facet 怎么处理**：Facet 本来就索引整个 Vault。打开时和运行期间每隔一段时间，取一条有 `slot`、`process_at` 已到、还没有 `processed_at` 的最早记录，按 `slot` 处理，写回 `processed_at` 和 `result`（或 `error`），再取下一条。记录本身留在原处，作为证据层，Facet 产出的笔记链回它。
-- **Clewline 怎么看状态**：用 FSEvents 监听 `records/`，只读最近两个月目录里记录的 frontmatter，不建缓存。
+- **Clewline 怎么看状态**：用 FSEvents 监听 `records/`，读取本月和上月的记录，根据 frontmatter 判断状态，从正文补充标题，不建缓存。解析失败的文件单独提示。
 - **多台电脑**：只在一台电脑的 Facet 上开启消化，否则两台会重复处理同一条。处理写回的字段集中在 frontmatter 末尾，减少 Git 合并冲突。
-- **改时间、撤回**：改 `process_at`，或删掉 `slot`。只对还没有 `processed_at` 的记录开放。
+- **处理结果**：`result` 是产出笔记的 wikilink，使用相对 Vault 根目录的真实文件夹路径，不用库 ID，可带 `#标题`。
+- **更改、取消投递**：只对没有 `processed_at` 的记录开放。更改时更新 `slot`、`process_at`，取消时同时删除这两个字段。
+- **重新投递**：同时有 `processed_at` 和 `error` 的记录为失败，Facet 不自动重试。只有用户手动选择「重新投递…」时，Clewline 才重新读取文件，确认仍为失败后删除 `processed_at`、`error`、`result`，再写入新的 `slot` 和 `process_at`。成功处理的记录不能更改投递。
 
 ## 6. Skills 管理（M2）
 
@@ -125,7 +133,7 @@ result: "[[llm/wiki/…]]"       # 失败时改写 error
 
 [Codex 官方文档](https://learn.chatgpt.com/docs/build-skills#where-codex-loads-local-skills)把 `$HOME/.agents/skills` 列为 USER 目录，明确支持软链接。Clewline 只向这个用户目录接入，不改系统内置 Skill。
 
-[OpenCode 官方文档](https://opencode.ai/docs/skills/)说明，同 ID 的全局来源按 `~/.claude/skills`、`~/.agents/skills`、`~/.config/opencode/skills` 顺序加载，后者优先。矩阵的开关只代表直接链接，另标“兼容读取”。关掉 OpenCode 自己的链接后，同 ID 的兼容项仍可被发现。矩阵不推断项目、插件、权限规则或当前会话实际加载结果。
+[OpenCode 官方文档](https://opencode.ai/docs/skills/)说明，同 ID 的全局来源按 `~/.claude/skills`、`~/.agents/skills`、`~/.config/opencode/skills` 顺序加载，后者优先。矩阵的复选框只代表直接链接，兼容读取另标“自动共享”。关掉 OpenCode 自己的链接后，同 ID 的兼容项仍可被发现。矩阵不推断项目、插件、权限规则或当前会话实际加载结果。
 
 要只对 OpenCode 排除一项，在 [全局配置](https://opencode.ai/docs/config/) `~/.config/opencode/opencode.json` 的 `permissions` 数组中追加如下规则。用目录对应的 Skill ID 替换 `example-skill`，放在宽泛的 allow 规则之后，最后匹配的规则生效。
 
@@ -139,13 +147,13 @@ result: "[[llm/wiki/…]]"       # 失败时改写 error
 
 | ID | 需求 | 来源 |
 |---|---|---|
-| K01 | 矩阵视图：行是 `~/.skills` 里的 skill，列是各 Agent，格子是开关；打开就在该 Agent 的目录里建软链接，关掉就删软链接 | 用户 |
-| K02 | 每个 skill 显示 SKILL.md 里的 name 和 description，支持搜索 | 补充 |
-| K03 | 显示来源仓库和安装时间（读 `.skill-lock.json`）；安装、更新仍交给 skills CLI | 补充 |
+| K01 | 矩阵视图：行是 `~/.skills` 里的 skill，列是各 Agent，格子是复选框，启用时在该 Agent 的目录里建软链接，停用时删软链接，成功后只更新对应格子 | 用户 |
+| K02 | 每个 skill 显示 SKILL.md 里的 name 和 description，支持搜索和「全部 / 未启用 / 已启用」筛选，至少有一个直接链接即为已启用 | 补充 |
+| K03 | 显示来源仓库和安装时间（读 `.skill-lock.json`）；来源文件或单项 SKILL.md 出错时提示并保留其余信息。安装、更新仍交给 skills CLI | 补充 |
 | K04 | 只管理指向 `~/.skills` 的软链接；Agent 目录里的真实文件夹（如 Codex 的 `.system`、Claude 的 `synced/`）只显示，不动 | 补充 |
-| K05 | 批量操作：把一个 skill 接入全部 Agent，或把某个 Agent 的配置复制给另一个 | 补充，可删 |
+| K05 | 批量操作：在所有 Agent 中启用或停用一个 skill，或把某个 Agent 的配置复制给另一个 | 补充，可删 |
 
-Agent 的默认目录和兼容来源集中在 `Agent.info`。管理窗可更改 Vault 根目录、Skills 正本和四个 Agent 目录，不迁移旧数据。批量复制只同步可管理的直接链接，确认后会移除目标列多余链接，跳过只读项。
+Agent 的默认目录和兼容来源集中在 `Agent.info`。独立设置窗可选择或输入 Vault 根目录、Skills 正本和四个 Agent 目录，存储时去掉首尾空白，不迁移旧数据。批量复制只同步可管理的直接链接。确认前列出将启用、停用和跳过的项数，确认后移除目标列多余链接，跳过未托管项。单项失败不影响后续操作，结束时列出未完成项。
 
 ## 7. 调用链路（M3，不急）
 
