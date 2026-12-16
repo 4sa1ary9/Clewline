@@ -35,7 +35,7 @@ Apple 原生 API 优先。确需新增依赖时先说明原因，用 `exact:` �
 ## 6. 验证
 
 - 纯文档修改不编译。代码修改用现有构建命令做一次编译检查。
-- 本机只有 Command Line Tools：默认的 27.2 SDK 加载不了 SwiftUI 宏，构建和测试都指定 26.5 SDK；测试还要关掉沙盒并显式加载 Testing 宏插件。micod 的命令（跑通后按本项目实际路径改写在这里）：编译 `swift build --package-path App --sdk /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk`；测试 `swift test --package-path App --disable-sandbox --sdk /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk -Xswiftc -load-plugin-library -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing/libTestingMacros.dylib`；打包 `Scripts/bundle.sh`。
+- 本机只有 Command Line Tools：默认的 27.2 SDK 加载不了 SwiftUI 宏，构建和测试都指定 26.5 SDK；测试还要关掉沙盒并显式加载 Testing 宏插件。本项目命令：编译 `swift build --package-path App --sdk /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk`；测试 `swift test --package-path App --disable-sandbox --sdk /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk -Xswiftc -load-plugin-library -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing/libTestingMacros.dylib`；打包 `Scripts/bundle.sh`。手动开发验收时可用 `CLEWLINE_HOME` 指向临时主目录，隔离 Vault、Skills 和槽配置。
 - 只为核心规则补测试：记录文件的读写与 frontmatter、处理时间（今晚、明早）的计算、记录状态判定、Skills 矩阵的软链接判定与开关、调用链路的父子关系解析。用 fixture，不为样式或简单模型写测试。
 - 不写冒烟测试、临时验证脚本或覆盖率工程。不篡改测试，不放宽断言，不声称未执行的测试已通过。
 

@@ -46,6 +46,13 @@ Mac 菜单栏小工具，面向本机单用户，主要应对 ADHD 的注意力�
 | Q06 | 菜单栏面板列出最近 20 条记录，可以投递到槽或删除 | 补充 |
 | Q07 | 手机端以后再做；先用 flomo 或 iOS 快捷指令，由 Facet 的 Agent 拉取 | 补充 |
 
+### 3.1 本机使用和权限
+
+- 按 `⌥⌘N` 呼出或收起速记。用 Carbon `RegisterEventHotKey` 注册组合键，无需输入监控或辅助功能。冲突时，单击菜单栏图标仍可打开速记。草稿在本次运行期间保留，退出应用会丢弃未保存的草稿。
+- 保存、投递和拖放独立于上下文权限。首次访问 Vault 所在的“文稿”文件夹时，若 macOS 询问，点“允许”。之后可在系统设置 → 隐私与安全性 → [文件与文件夹](https://support.apple.com/zh-cn/guide/mac-help/mchld5a35146/mac) 中调整。
+- Safari、Safari 技术预览版、Chrome、Edge、Brave 和 Chromium 通过 Apple Events 读取当前标签页。首次在对应浏览器中速记时点“允许”，或到隐私与安全性 → [自动化](https://support.apple.com/zh-cn/guide/mac-help/mchl108e1718/mac) → Clewline 勾选浏览器。可在管理窗的设置里关闭。无需开启浏览器的 JavaScript 自动化。
+- 选中文字只从前台应用的 `AXSelectedText` 读取。需要时到隐私与安全性 → [辅助功能](https://support.apple.com/zh-cn/guide/mac-help/mh43185/mac) 添加并开启 Clewline。未授权或应用不提供选区时跳过，不模拟复制，不改剪贴板。选区作为 Markdown 引用附在正文后面，保存前可以一键移除全部上下文。
+
 ## 4. 中转槽（M1）
 
 | ID | 需求 | 来源 |
@@ -66,6 +73,10 @@ Mac 菜单栏小工具，面向本机单用户，主要应对 ADHD 的注意力�
   {"id": "later",     "name": "稍后读", "defaultTime": "tonight"}
 ]
 ```
+
+首次打开面板或选择投递时生成上面的配置。修改后重新打开即可加载。槽的 `defaultTime` 可用 `now`（缺省）、`tonight`（本地 20:00，已过则立即）、`tomorrow`（次日 09:00）。投递时也可以自选日期和时间。
+
+单击槽查看本月和上月该槽的所有记录，未筛选时只显示最近 20 条。文件拖入后复制到同名附件目录，原文件不移动。删除需确认，Markdown 记录进入废纸篓，保留附件和处理结果。撤回移除 `slot` 和 `process_at`，保留原记录。
 
 ## 5. 数据：记录库（Clewline 与 Facet 的约定）
 
@@ -101,17 +112,28 @@ result: "[[llm/wiki/…]]"       # 失败时改写 error
 
 ## 6. Skills 管理（M2）
 
-### 6.1 现状（2026-12-15 本机）
+### 6.1 本机现状和官方规则（2026-12-16）
 
-- `~/.skills/` 有 64 个 skill，由 skills CLI 安装，`.skill-lock.json` 记着每个 skill 的来源仓库和提交。
-- 各 Agent 的全局目录都是指向 `~/.skills` 的软链接，而且是同一批 18 个，另外 46 个没接进任何 Agent：
+只读统计发现 `~/.skills/` 下有 65 个含 `SKILL.md` 的目录。下表前三个目录接入同一批 18 个，另有 47 个未直接接入。`.skill-lock.json` 只有 53 条来源和安装记录，缺失项仍显示在矩阵中。
 
-| Agent | 全局 skills 目录 | 现状 |
+| Agent | 用户级 skills 目录 | 本机现状 |
 |---|---|---|
-| Claude Code | `~/.claude/skills/` | 18 个软链接 |
-| Codex | `~/.agents/skills/` | 18 个软链接（`~/.codex/skills/` 只有系统自带的 `.system`）；官方文档对用户级路径说法不一，M2 核实 |
+| Claude Code | `~/.claude/skills/` | 18 个软链接，另有只读的 `synced/` |
+| Codex | `~/.agents/skills/` | 18 个软链接，`~/.codex/skills/.system/` 单独列为只读 |
 | Antigravity | `~/.gemini/config/skills/` | 18 个软链接 |
-| OpenCode | `~/.config/opencode/skills/` | 目录不存在；它还会兼容读取 `~/.agents/skills/` 和 `~/.claude/skills/`，单独排除要在它自己的配置里处理，M2 实测 |
+| OpenCode v2.5.1 | `~/.config/opencode/skills/` | 目录尚不存在，兼容目录里有 18 个不同的 Skill |
+
+[Codex 官方文档](https://learn.chatgpt.com/docs/build-skills#where-codex-loads-local-skills)把 `$HOME/.agents/skills` 列为 USER 目录，明确支持软链接。Clewline 只向这个用户目录接入，不改系统内置 Skill。
+
+[OpenCode 官方文档](https://opencode.ai/docs/skills/)说明，同 ID 的全局来源按 `~/.claude/skills`、`~/.agents/skills`、`~/.config/opencode/skills` 顺序加载，后者优先。矩阵的开关只代表直接链接，另标“兼容读取”。关掉 OpenCode 自己的链接后，同 ID 的兼容项仍可被发现。矩阵不推断项目、插件、权限规则或当前会话实际加载结果。
+
+要只对 OpenCode 排除一项，在 [全局配置](https://opencode.ai/docs/config/) `~/.config/opencode/opencode.json` 的 `permissions` 数组中追加如下规则。用目录对应的 Skill ID 替换 `example-skill`，放在宽泛的 allow 规则之后，最后匹配的规则生效。
+
+```json
+{"action": "skill", "resource": "example-skill", "effect": "deny"}
+```
+
+该规则会在模型列表中隐藏该 ID 并拒绝加载。Clewline 不写 OpenCode 配置。兼容目录判定由临时目录测试覆盖，真实会话的权限效果待用户验收。
 
 ### 6.2 需求
 
@@ -123,7 +145,7 @@ result: "[[llm/wiki/…]]"       # 失败时改写 error
 | K04 | 只管理指向 `~/.skills` 的软链接；Agent 目录里的真实文件夹（如 Codex 的 `.system`、Claude 的 `synced/`）只显示，不动 | 补充 |
 | K05 | 批量操作：把一个 skill 接入全部 Agent，或把某个 Agent 的配置复制给另一个 | 补充，可删 |
 
-Agent 目录登记在一张小表里（Agent 名、目录、是否兼容读取其他目录），新增 Agent 只改这张表。
+Agent 的默认目录和兼容来源集中在 `Agent.info`。管理窗可更改 Vault 根目录、Skills 正本和四个 Agent 目录，不迁移旧数据。批量复制只同步可管理的直接链接，确认后会移除目标列多余链接，跳过只读项。
 
 ## 7. 调用链路（M3，不急）
 
@@ -184,7 +206,7 @@ Agent 目录登记在一张小表里（Agent 名、目录、是否兼容读取�
 | 阶段 | 内容 | 验收 |
 |---|---|---|
 | M1 速记与中转槽 | 速记浮窗、记录写入、菜单栏面板（最近记录、各槽状态）、拖放投递、处理时间、撤回 | 一个快捷键记下一条决策，5 秒内回到原来的工作；从 Safari 拖一个网址到「融入知识库」、选「今晚」，到点后 Facet 处理，面板显示已处理并能跳到产出的笔记 |
-| M2 Skills 管理 | 管理窗、矩阵视图、软链接开关、来源信息；OpenCode 兼容目录实测 | 把一个未接入的 skill 只接给 Codex，Codex 新会话能用，Claude Code 看不到 |
+| M2 Skills 管理 | 管理窗、矩阵视图、软链接开关、来源信息；OpenCode 兼容目录实测 | 把一个未接入的 skill 只接给 Codex，Codex 新会话能用，Claude Code 看不到，OpenCode 显示兼容来源 |
 | M3 调用链路 | 四家会话与 Ghostty 标签定位、链路树、状态、跳转、复制 session_id 与 resume 命令 | Claude 通过 `codex-worker` 派活时，面板里实时出现 Claude → Codex 的链路，点击能切到对应标签页 |
 | 以后 | 手机端速记；多端只读查看 | 按需排期 |
 
